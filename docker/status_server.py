@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -39,6 +40,8 @@ MAX_DAYS = 60
 NGAMES = 60  # recent games pulled for the table and by-color/speed stats
 OPENINGS_REFRESH = 600  # seconds between incremental all-time openings pulls
 REFRESH_INTERVAL = 20  # seconds between warm passes (each URL still honours its ttl)
+IDLE_AFTER = 300  # stop polling lichess once nobody has viewed the page this long
+BACKOFF_429 = 90  # lichess asks for a full minute of silence after a 429
 BOT_NICE = 10  # the bot/engine yields the CPU to the dashboard when both want it
 
 
@@ -255,6 +258,21 @@ def update_engine():
 _cache: dict = {}
 _cache_lock = threading.Lock()
 
+# Lichess rate limits by IP, and the bot shares this container's IP - a 429
+# earned by the dashboard also stalls the bot's own game and challenge calls.
+# So any 429 silences every dashboard read until the backoff has passed.
+_backoff_until = 0.0
+
+
+def rate_limited():
+    return time.time() < _backoff_until
+
+
+def note_error(e):
+    global _backoff_until
+    if isinstance(e, urllib.error.HTTPError) and e.code == 429:
+        _backoff_until = time.time() + BACKOFF_429
+
 
 def api_calls(u):
     """The endpoints the dashboard renders from: (url, headers, ttl, ndjson).
@@ -267,8 +285,11 @@ def api_calls(u):
         "user": (f"https://lichess.org/api/user/{u}", None, 60, False),
         "status": (f"https://lichess.org/api/users/status?ids={u}&withGameIds=true",
                    None, 15, False),
+        # The game export is lichess's most tightly limited endpoint, and the
+        # list only changes when a game ends - `warm` forces a refetch when
+        # the profile's game count moves; the long ttl is just a safety net.
         "games": (f"https://lichess.org/api/games/user/{u}?max={NGAMES}&opening=true",
-                  {"Accept": "application/x-ndjson"}, 60, True),
+                  {"Accept": "application/x-ndjson"}, 1800, True),
         "history": (f"https://lichess.org/api/user/{u}/rating-history", None, 300, False),
     }
 
@@ -283,8 +304,8 @@ def refetch(url, headers=None, ttl=60, ndjson=False, force=False):
     now = time.time()
     with _cache_lock:
         hit = _cache.get(url)
-    if hit and hit[0] > now and not force:
-        return hit[1]
+    if (hit and hit[0] > now and not force) or rate_limited():
+        return hit[1] if hit else None
     req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
@@ -294,7 +315,8 @@ def refetch(url, headers=None, ttl=60, ndjson=False, force=False):
         with _cache_lock:
             _cache[url] = (now + ttl, data)
         return data
-    except Exception:
+    except Exception as e:
+        note_error(e)
         return hit[1] if hit else None  # serve stale data over nothing
 
 
@@ -470,7 +492,7 @@ def openings_store(u, refresh=False):
         if _openings_cache is None:
             _openings_cache = _load_openings()
         store = _openings_cache
-        if not refresh:
+        if not refresh or rate_limited():
             return store
         if time.time() - _openings_last < OPENINGS_REFRESH and store["since"]:
             return store
@@ -524,8 +546,9 @@ def openings_store(u, refresh=False):
                 created = g.get("createdAt", 0)
                 if created + 1 > store["since"]:
                     store["since"] = created + 1
-    except Exception:
-        pass  # a partial pull is still consistent: the cursor only advances
+    except Exception as e:
+        note_error(e)
+        # a partial pull is still consistent: the cursor only advances
               # past games already tallied, so the next pass resumes there
     with _openings_lock:
         _openings_cache = store
@@ -1330,10 +1353,17 @@ def warm():
     u = username()
     if not u:
         return  # no token, or lichess is down - retry on the next pass
+    global _games_count
     calls = api_calls(u)
-    specs = list(calls.values())
+    specs = [s for k, s in calls.items() if k != "games"]
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as pool:
         list(pool.map(lambda s: refetch(*s), specs))
+
+    # The game list is pulled only when the profile says a game has finished
+    # (or the safety-net ttl runs out), not on every pass.
+    count = ((fetch(*calls["user"]) or {}).get("count") or {}).get("all")
+    if refetch(*calls["games"], force=count != _games_count) is not None:
+        _games_count = count
 
     # Redraw only when the rating history actually came back down the wire
     # (its ttl is minutes, this loop runs in seconds) - the cache stamp only
@@ -1347,13 +1377,33 @@ def warm():
     openings_store(u, refresh=True)  # no-ops until OPENINGS_REFRESH has passed
 
 
+_games_count = None  # profile game count the cached game list was pulled at
+_last_view = time.time()  # warm once at start-up so the first visit is fresh
+_viewed = threading.Event()
+
+
+def note_view():
+    """Called per page request; wakes an idle refresher straight away."""
+    global _last_view
+    _last_view = time.time()
+    _viewed.set()
+
+
 def refresher():
+    # Polling around the clock for a page nobody is looking at only spends
+    # lichess's rate limit, which the bot shares - so go quiet once the
+    # dashboard has been unviewed for IDLE_AFTER, and resume on the next visit
+    # (that first render serves the cache from when it went idle).
     while True:
-        try:
-            warm()
-        except Exception:
-            pass  # a failed pass must never kill the loop; the page just ages
-        time.sleep(REFRESH_INTERVAL)
+        if time.time() - _last_view < IDLE_AFTER:
+            try:
+                warm()
+            except Exception:
+                pass  # a failed pass must never kill the loop; the page just ages
+            time.sleep(REFRESH_INTERVAL)
+        else:
+            _viewed.wait()
+        _viewed.clear()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1364,6 +1414,7 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/games.pgn":
             self.send_pgn(q.get("scope", ["all"])[0])
             return
+        note_view()
 
         view = "all"
         vs = q.get("vs", ["all"])[0]
@@ -1393,6 +1444,9 @@ class Handler(BaseHTTPRequestHandler):
         if not u:
             self.send_error(503, "not connected to lichess yet")
             return
+        if rate_limited():
+            self.send_error(503, "lichess rate limit - try again in a minute")
+            return
         url = f"https://lichess.org/api/games/user/{u}?opening=true&evals=false"
         name = f"{u}-all-games.pgn"
         if scope == "recent":
@@ -1404,6 +1458,7 @@ class Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=120) as r:
                 data = r.read()
         except Exception as e:
+            note_error(e)
             self.send_error(502, f"lichess export failed: {e}")
             return
         self.send_response(200)

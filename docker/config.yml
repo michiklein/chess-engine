@@ -63,4 +63,5 @@ matchmaking:
     - 3
   challenge_mode: "rated"          # rated games so the rating establishes
   opponent_rating_difference: 1000
-  challenge_filter: fine         
+  challenge_filter: coarse         # a decline skips that bot for a day, instead of
+  #                                  re-asking it with each other time control

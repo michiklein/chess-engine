@@ -22,6 +22,15 @@ RUN apt-get update && \
     pip install --no-cache-dir -r /lichess-bot/requirements.txt && \
     apt-get purge -y git && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 
+# lichess-bot hard-codes 60s between matchmaking challenges; while idle and
+# getting declined that is a challenge a minute, which earns 429s from
+# lichess. Stretch it, and fail the build if upstream renames the line rather
+# than silently shipping the old pace.
+ARG CHALLENGE_GAP_MINUTES=5
+RUN sed -i "s/self.min_wait_time = seconds(60)/self.min_wait_time = minutes(${CHALLENGE_GAP_MINUTES})/" \
+        /lichess-bot/lib/matchmaking.py && \
+    grep -q "self.min_wait_time = minutes(${CHALLENGE_GAP_MINUTES})" /lichess-bot/lib/matchmaking.py
+
 COPY --from=build /build/chess_engine /engine/chess_engine
 COPY docker/config.yml /lichess-bot/config.yml.tmpl
 COPY docker/status_server.py /status_server.py
