@@ -13,6 +13,7 @@ import datetime
 import html
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -80,6 +81,62 @@ def state_file(env, name):
 OPENINGS_FILE = state_file("OPENINGS_CACHE", "openings.json")
 PEAKS_FILE = state_file("PEAKS_CACHE", "peaks.json")
 UPDATES_FILE = state_file("UPDATES_CACHE", "engine_updates.json")
+SETTINGS_FILE = state_file("SETTINGS_CACHE", "settings.json")
+BOT_CONFIG = os.path.join(BOT_DIR, "config.yml")
+
+
+# ---------------------------------------------------------------------------
+# Challenge switches
+# ---------------------------------------------------------------------------
+#
+# Dashboard toggles for what the bot plays, persisted in the state dir and
+# written into lichess-bot's config.yml on every spawn. lichess-bot reads its
+# config once at start-up, so a flip needs a bot restart to take effect.
+
+# key: (button label, config.yml key, value when on, value when off)
+SWITCHES = {
+    "matchmaking": ("send challenges", "allow_matchmaking", "true", "false"),
+    "bots": ("accept bots", "accept_bot", "true", "false"),
+    # only_bot is inverted: on means humans are turned away
+    "humans": ("accept humans", "only_bot", "false", "true"),
+}
+
+
+def load_settings():
+    s = {k: True for k in SWITCHES}
+    try:
+        with open(SETTINGS_FILE) as f:
+            s.update({k: bool(v) for k, v in json.load(f).items() if k in SWITCHES})
+    except Exception:
+        pass
+    return s
+
+
+def save_settings(s):
+    try:
+        tmp = SETTINGS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f)
+        os.replace(tmp, SETTINGS_FILE)
+    except Exception:
+        pass
+
+
+def apply_settings():
+    """Rewrite the switch values in config.yml; comments are left intact."""
+    s = load_settings()
+    try:
+        with open(BOT_CONFIG) as f:
+            text = f.read()
+    except OSError:
+        return
+    for key, (_, cfg_key, on, off) in SWITCHES.items():
+        text, n = re.subn(rf"^(\s*{cfg_key}:\s*)\S+", rf"\g<1>{on if s[key] else off}",
+                          text, count=1, flags=re.M)
+        if not n:
+            print(f"status_server: {cfg_key} missing from {BOT_CONFIG}", file=sys.stderr)
+    with open(BOT_CONFIG, "w") as f:
+        f.write(text)
 
 
 # ---------------------------------------------------------------------------
@@ -108,6 +165,7 @@ class Supervisor:
         than os.nice via preexec_fn, which is not safe to call from a process
         with this many threads running.
         """
+        apply_settings()
         try:
             return subprocess.Popen(["nice", "-n", str(BOT_NICE)] + BOT_CMD, cwd=BOT_DIR)
         except FileNotFoundError:
@@ -141,6 +199,37 @@ class Supervisor:
 
 
 supervisor = Supervisor()
+
+_restart_pending = threading.Event()
+
+
+def in_game():
+    """Live check, failing safe: an unknown answer counts as mid-game."""
+    u = username()
+    if not u:
+        return True
+    status = refetch(*api_calls(u)["status"])
+    return not status or bool(status[0].get("playing"))
+
+
+def restart_when_idle():
+    """Restart the bot so a switch takes effect, but never mid-game: killing
+    lichess-bot during a game forfeits it on time."""
+    if not supervisor.alive() or _restart_pending.is_set():
+        return  # stopped: the next start applies it; pending: that restart will
+    _restart_pending.set()
+
+    def worker():
+        try:
+            while supervisor.alive() and supervisor.desired:
+                if not in_game():
+                    supervisor.stop()
+                    supervisor.start()
+                    return
+                time.sleep(30)
+        finally:
+            _restart_pending.clear()
+    threading.Thread(target=worker, daemon=True).start()
 
 
 _engine_ver = None
@@ -949,7 +1038,16 @@ def controls(running):
                 'onsubmit="return confirm(\'Reset peak ratings to the current ratings?\')">'
                 '<button>reset peaks</button></form>')
     chip = "running" if running else "stopped"
-    return f'<div class="controls">{buttons}<span class="chipstate">bot: {chip}</span></div>'
+    s = load_settings()
+    on_cls = ' class="primary"'
+    toggles = "".join(
+        f'<form method="post" action="/toggle/{k}"><button{on_cls if s[k] else ""}>'
+        f'{label}: {"on" if s[k] else "off"}</button></form>'
+        for k, (label, *_) in SWITCHES.items())
+    if _restart_pending.is_set():
+        toggles += '<span class="chipstate">applies when the current game ends</span>'
+    return (f'<div class="controls">{buttons}<span class="chipstate">bot: {chip}</span></div>'
+            f'<div class="controls">{toggles}</div>')
 
 
 def version_card(sub, label):
@@ -1482,6 +1580,13 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/reset-peaks":
             reset_peaks()
             supervisor.status = "peak ratings reset to current"
+        elif self.path.startswith("/toggle/") and self.path[8:] in SWITCHES:
+            key = self.path[8:]
+            s = load_settings()
+            s[key] = not s[key]
+            save_settings(s)
+            restart_when_idle()
+            supervisor.status = f'{SWITCHES[key][0]}: {"on" if s[key] else "off"}'
         self.send_response(303)
         self.send_header("Location", "/")
         self.end_headers()

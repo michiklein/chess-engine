@@ -16,13 +16,16 @@ services:
     container_name: kleinibot
     environment:
       LICHESS_BOT_TOKEN: "PASTE_YOUR_TOKEN_HERE"
-    ports:
-      - "8087:8087"
+    # Host networking: on this server, bridge-networked containers can't
+    # reliably reach lichess.org (outbound HTTPS times out, "Network is
+    # unreachable"). The dashboard binds 8087 directly on the host.
+    network_mode: host
     volumes:
       # Keeps the engine-version history across image updates (a pull
       # recreates the container and would otherwise wipe it).
       - /DATA/AppData/kleinibot:/data
     restart: unless-stopped
+    stop_grace_period: 30s
     # In cores, not percent: 10% of the DXP2800's four (Intel N100).
     # The search is single-threaded, so 1.0 would be the useful ceiling.
     cpus: 0.4

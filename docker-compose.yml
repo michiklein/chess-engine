@@ -14,8 +14,9 @@ services:
     environment:
       # required at runtime (the entrypoint enforces it), optional for build
       - LICHESS_BOT_TOKEN=${LICHESS_BOT_TOKEN:-}
-    ports:
-      - "8087:8087"   # status page (web UI for the ZimaOS app tile)
+    # Host networking: on the ZimaOS box, bridge-networked containers can't
+    # reliably reach lichess.org. The status page binds 8087 on the host.
+    network_mode: host
     volumes:
       # Dashboard state: the engine-version log lives here and is the only
       # thing that cannot be rebuilt from Lichess, so it must outlive the
